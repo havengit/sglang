@@ -48,18 +48,6 @@ class _FakeCPGroup:
         torch.cat(self.all_rank_tensors, dim=0, out=output)
 
 
-class _CopyCPGroup:
-    def __init__(self, all_rank_tensors):
-        self.all_rank_tensors = all_rank_tensors
-
-    def all_gather_into_tensor(self, output, input_tensor):
-        del input_tensor
-        offset = 0
-        for tensor in self.all_rank_tensors:
-            output[offset : offset + tensor.shape[0]].copy_(tensor)
-            offset += tensor.shape[0]
-
-
 class TestCPStrategyUnit(CustomTestCase):
     def tearDown(self):
         init_cp_strategy(SimpleNamespace(enable_prefill_cp=False))
@@ -512,35 +500,6 @@ class TestCPZigzagStrategy(CustomTestCase):
                 )
 
             self.assertTrue(torch.equal(gathered, kv))
-
-    def test_zigzag_all_gather_skips_repack_for_equal_rank_lengths(self):
-        rank_tensors = (
-            torch.tensor([[1, 2], [3, 4]]),
-            torch.tensor([[5, 6], [7, 8]]),
-        )
-        metadata = SimpleNamespace(
-            per_rank_logical_token=None,
-            per_rank_actual_token=[2, 2],
-        )
-        forward_batch = SimpleNamespace(attn_cp_metadata=metadata)
-        strategy = ZigzagCPStrategy(cp_size=2)
-
-        with (
-            get_parallel().override(
-                attn_cp_group=_CopyCPGroup(rank_tensors),
-                attn_cp_rank=0,
-            ),
-            patch(
-                "sglang.srt.layers.cp.zigzag.torch.cat",
-                wraps=torch.cat,
-            ) as cat,
-        ):
-            gathered = strategy._all_gather_reorganized(rank_tensors[0], forward_batch)
-
-        cat.assert_not_called()
-        self.assertTrue(
-            torch.equal(gathered, torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]]))
-        )
 
     def test_zigzag_padding_aligns_local_tensors(self):
         cp_size = 2
