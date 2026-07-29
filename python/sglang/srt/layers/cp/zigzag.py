@@ -460,6 +460,9 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             )
         group.all_gather_into_tensor(gathered, x)
 
+        if all(per_rank_len == max_len for per_rank_len in per_rank_token):
+            return gathered
+
         chunks = torch.split(gathered, [max_len] * self.cp_size, dim=0)
         return torch.cat(
             [
