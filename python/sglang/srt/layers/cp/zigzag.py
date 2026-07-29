@@ -63,8 +63,6 @@ class ZigzagContextParallelMetadata(BaseContextParallelMetadata):
     zigzag_index: Optional[List[int]] = None
     cp_reverse_index: Optional[List[int]] = None
     reverse_split_len: Optional[List[int]] = None
-    kv_reorder_natural_offsets_tensor: Optional[Any] = None
-    kv_reorder_source_offsets_tensor: Optional[Any] = None
 
     # Per-rank aggregate lists have length cp_size.
     per_rank_actual_token: Optional[List[int]] = None
@@ -202,14 +200,6 @@ class ZigzagCPStrategy(ContextParallelStrategy):
                 reverse_split_len.append(
                     per_seq_block_sizes[batch_id][cp_segment_num - 1 - rank]
                 )
-        gathered_segment_offsets = [0] + list(accumulate(reverse_split_len))
-        natural_segment_lengths = [
-            reverse_split_len[index] for index in cp_reverse_index
-        ]
-        kv_reorder_natural_offsets = [0] + list(accumulate(natural_segment_lengths))
-        kv_reorder_source_offsets = [
-            gathered_segment_offsets[index] for index in cp_reverse_index
-        ]
 
         kv_len_prev_list: List[int] = []
         kv_len_next_list: List[int] = []
@@ -247,19 +237,12 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         assert len(cp_reverse_index) == bs * cp_segment_num
         assert sorted(cp_reverse_index) == list(range(bs * cp_segment_num))
         assert sum(per_rank_actual_token) == total_seq_lens
-        assert natural_segment_lengths == split_list
 
         return ZigzagContextParallelMetadata(
             split_list=split_list,
             zigzag_index=zigzag_index,
             cp_reverse_index=cp_reverse_index,
             reverse_split_len=reverse_split_len,
-            kv_reorder_natural_offsets_tensor=torch.tensor(
-                kv_reorder_natural_offsets, device=device, dtype=torch.int32
-            ),
-            kv_reorder_source_offsets_tensor=torch.tensor(
-                kv_reorder_source_offsets, device=device, dtype=torch.int32
-            ),
             per_rank_actual_token=per_rank_actual_token,
             max_rank_len=max_rank_len,
             kv_len_prev_tensor=torch.tensor(
@@ -420,12 +403,11 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         k_dim = k.shape[-1]
         v_dim = v.shape[-1]
         kv_cache = torch.cat([k, v], dim=-1).contiguous()
-        key_cache_full, value_cache_full = self._gather_and_split_kv_cache(
-            kv_cache,
-            forward_batch,
-            k_dim,
-            v_dim,
-        )
+        key_cache_full, value_cache_full = self.gather_kv_cache(
+            kv_cache, forward_batch
+        ).split([k_dim, v_dim], dim=-1)
+        key_cache_full = key_cache_full.contiguous()
+        value_cache_full = value_cache_full.contiguous()
         get_token_to_kv_pool().set_kv_buffer(
             layer,
             KVWriteLoc(cache_loc, swa_loc),
@@ -434,40 +416,6 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             layer.k_scale,
             layer.v_scale,
         )
-
-    def _gather_and_split_kv_cache(
-        self,
-        kv_cache: torch.Tensor,
-        forward_batch,
-        k_dim: int,
-        v_dim: int,
-    ):
-        meta = getattr(forward_batch, "attn_cp_metadata", None)
-        can_use_fused_reorder = (
-            kv_cache.is_cuda
-            and kv_cache.dtype in (torch.bfloat16, torch.float16)
-            and meta is not None
-            and meta.kv_reorder_natural_offsets_tensor is not None
-            and meta.kv_reorder_source_offsets_tensor is not None
-        )
-        if can_use_fused_reorder:
-            from sglang.kernels.ops.kvcache.zigzag_reorder_kv import (
-                split_zigzag_gathered_kv,
-            )
-
-            gathered_kv = self._all_gather_reorganized(kv_cache, forward_batch)
-            return split_zigzag_gathered_kv(
-                gathered_kv,
-                meta.kv_reorder_natural_offsets_tensor,
-                meta.kv_reorder_source_offsets_tensor,
-                k_dim=k_dim,
-                v_dim=v_dim,
-            )
-
-        key_cache_full, value_cache_full = self.gather_kv_cache(
-            kv_cache, forward_batch
-        ).split([k_dim, v_dim], dim=-1)
-        return key_cache_full.contiguous(), value_cache_full.contiguous()
 
     def materialize_full_mla_kv(
         self, forward_batch, layer: Any, k_nope: Any, k_rope: Any

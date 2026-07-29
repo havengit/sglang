@@ -234,10 +234,6 @@ class TestCPZigzagStrategy(CustomTestCase):
 
         actual_seq_q_combined_list = actual_seq_q_prev_list + actual_seq_q_next_list
         kv_len_combined_list = kv_len_prev_list + kv_len_next_list
-        gathered_segment_offsets = [0] + list(accumulate(reverse_split_len))
-        natural_segment_lengths = [
-            reverse_split_len[index] for index in cp_reverse_index
-        ]
 
         return {
             "bs": bs,
@@ -256,11 +252,6 @@ class TestCPZigzagStrategy(CustomTestCase):
             "kv_len_combined_list": kv_len_combined_list,
             "cu_seqlens_q_combined": [0] + list(accumulate(actual_seq_q_combined_list)),
             "cu_seqlens_kv_combined": [0] + list(accumulate(kv_len_combined_list)),
-            "kv_reorder_natural_offsets": [0]
-            + list(accumulate(natural_segment_lengths)),
-            "kv_reorder_source_offsets": [
-                gathered_segment_offsets[index] for index in cp_reverse_index
-            ],
         }
 
     def _assert_metadata_matches(self, metadata, expected):
@@ -334,20 +325,6 @@ class TestCPZigzagStrategy(CustomTestCase):
         self.assertEqual(
             metadata.max_seqlen_q_combined,
             max(expected["actual_seq_q_combined_list"]),
-        )
-        self.assertEqual(
-            metadata.kv_reorder_natural_offsets_tensor.cpu().tolist(),
-            expected["kv_reorder_natural_offsets"],
-        )
-        self.assertEqual(
-            metadata.kv_reorder_source_offsets_tensor.cpu().tolist(),
-            expected["kv_reorder_source_offsets"],
-        )
-        self.assertEqual(metadata.kv_reorder_natural_offsets_tensor.dtype, torch.int32)
-        self.assertEqual(metadata.kv_reorder_source_offsets_tensor.dtype, torch.int32)
-        self.assertEqual(
-            metadata.kv_reorder_natural_offsets_tensor[-1].item(),
-            metadata.total_seq_lens,
         )
 
     def _padded_rank_tensors(self, x, *, cp_size, seq_lens, extend_seq_lens):
@@ -650,49 +627,6 @@ class TestCPZigzagStrategy(CustomTestCase):
         self.assertTrue(torch.equal(written_key, key))
         self.assertTrue(torch.equal(written_value, value))
         self.assertEqual((k_scale, v_scale), ("key-scale", "value-scale"))
-
-    def test_zigzag_cuda_kv_gather_uses_fused_reorder_and_split(self):
-        kv_cache = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
-        gathered_kv = object()
-        key_cache_full = object()
-        value_cache_full = object()
-        natural_offsets = object()
-        source_offsets = object()
-        forward_batch = SimpleNamespace(
-            attn_cp_metadata=SimpleNamespace(
-                kv_reorder_natural_offsets_tensor=natural_offsets,
-                kv_reorder_source_offsets_tensor=source_offsets,
-            )
-        )
-        strategy = ZigzagCPStrategy(cp_size=4)
-
-        with (
-            patch.object(
-                strategy,
-                "_all_gather_reorganized",
-                return_value=gathered_kv,
-            ) as gather,
-            patch(
-                "sglang.kernels.ops.kvcache.zigzag_reorder_kv.split_zigzag_gathered_kv",
-                return_value=(key_cache_full, value_cache_full),
-            ) as fused_split,
-        ):
-            result = strategy._gather_and_split_kv_cache(
-                kv_cache,
-                forward_batch,
-                k_dim=64,
-                v_dim=64,
-            )
-
-        gather.assert_called_once_with(kv_cache, forward_batch)
-        fused_split.assert_called_once_with(
-            gathered_kv,
-            natural_offsets,
-            source_offsets,
-            k_dim=64,
-            v_dim=64,
-        )
-        self.assertEqual(result, (key_cache_full, value_cache_full))
 
     def test_zigzag_flashattention_dispatch_runs_prev_then_next(self):
         cp_size = 2
