@@ -32,7 +32,9 @@ limitations under the License.
 #include <cuda_fp8.h>
 
 // using namespace cute must be at global scope BEFORE including dense_fp8 headers
-// (they use bare Tensor, make_tensor etc. from cute namespace)
+// (they use bare Tensor, make_tensor etc. from cute namespace). That mid-file
+// include is also why this subtree stays outside `namespace sglang` while the
+// rest of csrc/ moved into it - only entry.cuh, the host wrapper, is wrapped.
 using namespace cute;
 
 // Include the fp8 transpose utility
@@ -775,7 +777,7 @@ struct SparseMlaQ8Kv8PrefillKernel {
       constexpr int NUM_ROWS_PER_GROUP = B_TOPK / NUM_GROUPS;
       int idx_in_group = idx_in_warpgroup % GROUP_SIZE;
       int group_idx = idx_in_warpgroup / GROUP_SIZE;
-      int* gIndices = params.indices + s_q_idx * params.stride_indices_s_q;
+      int* gIndices = params.indices + s_q_idx * int64_t(params.stride_indices_s_q);
 
       int tile_shift = idx_in_group / 4;
       int col_in_tile = (idx_in_group % 4) * 16;
